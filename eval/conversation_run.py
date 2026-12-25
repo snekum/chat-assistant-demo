@@ -608,7 +608,8 @@ def git_state() -> tuple[str, bool]:
     return sha, dirty
 
 
-def write_run(rows: list[dict], convs: list[dict], askers: list, web_on: bool) -> str:
+def write_run(rows: list[dict], convs: list[dict], askers: list, web_on: bool,
+              sql_on: bool = False) -> str:
     sha, dirty = git_state()
     run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{sha}-conv"
     out = ROOT / "runs" / run_id
@@ -619,8 +620,8 @@ def write_run(rows: list[dict], convs: list[dict], askers: list, web_on: bool) -
                           "sha256": hashlib.sha256(CONVERSATIONS.read_bytes()).hexdigest()},
         "agent": {"model": agent.AGENT_MODEL,
                   "web": os.environ.get("WEB_MODE", "live") if web_on else "off",
-                  "model_picks": False,
-                  "prompt_sha256": hashlib.sha256(agent.base_prompt(web_on, False).encode())
+                  "model_picks": False, "sql": sql_on,
+                  "prompt_sha256": hashlib.sha256(agent.base_prompt(web_on, False, sql_on).encode())
                   .hexdigest(), "hybrid_search": tools.HYBRID_SEARCH,
                   "keep_turns": agent.KEEP_TURNS, "cold_cache_s": agent.COLD_CACHE_S},
         "clock": {"start": START_CLOCK, "turn_gap_s": TURN_GAP_S},
@@ -673,8 +674,9 @@ def main() -> None:
     box = MemoryOutbox()     # an eval never writes to the real outbox table
     convs, rows, spent, askers = load_conversations(), [], 0.0, []
     web_on = needs_web(convs)
+    sql_on = tools.SQL_TOOL_ENABLED and agent.facts_ready(conn)   # D-067: recorded in config
     chat = agent.build_agent(emb, conn, resolver, InMemorySaver(), web_enabled=web_on,
-                             model_picks=False, outbox=box,
+                             model_picks=False, outbox=box, sql_enabled=sql_on,
                              fact_checker=recording_checker(factcheck.check))
     for conv in convs:
         askers.append(asker_for(conn, resolver, asker, conv))
@@ -684,7 +686,7 @@ def main() -> None:
         if spent > SPEND_CEILING_USD:
             print(f"!! spend ceiling ${SPEND_CEILING_USD} crossed at ${spent:.3f}; stopping.")
             break
-    run_id = write_run(rows, convs, askers, web_on)
+    run_id = write_run(rows, convs, askers, web_on, sql_on)
     s = json.loads((ROOT / "runs" / run_id / "summary.json").read_text())
     print(f"{run_id}: checks {s['checks']} | by kind {s['by_kind']} | first words on tool turns "
           f"p50 {s['first_words_s']['tool_turns_p50']}s p95 {s['first_words_s']['tool_turns_p95']}s"

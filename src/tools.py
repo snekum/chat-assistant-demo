@@ -380,6 +380,11 @@ class Toolbox:
 # the same way; an eval in WEB_MODE=replay with no recordings recreates exactly that dead tool.
 WEB_SEARCH_ENABLED = True
 
+# Member facts in SQL (D-067): the chat agent gets query_members (read-only SQL over facts pulled
+# from the profiles, src/facts.py). Even when True, the agent attaches the tool only once
+# member_facts holds rows -- an empty table would answer "nobody in Texas" with confidence.
+SQL_TOOL_ENABLED = True
+
 TOOL_SCHEMAS: list[dict] = [
     {
         "name": "get_person_evidence",

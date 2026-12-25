@@ -57,11 +57,13 @@ from psycopg.rows import dict_row
 from typing_extensions import Annotated, NotRequired
 
 import factcheck
+import facts
 import hybrid
 import store
 from contracts import REFUSAL_STRING
 from outbox import PostgresOutbox
-from tools import MAX_PERSONS_PER_CALL, MODEL_PICKS, SCHEME, WEB_SEARCH_ENABLED, Toolbox
+from tools import (MAX_PERSONS_PER_CALL, MODEL_PICKS, SCHEME, SQL_TOOL_ENABLED,
+                   WEB_SEARCH_ENABLED, Toolbox)
 
 log = logging.getLogger("agent")
 
@@ -70,6 +72,7 @@ PROMPT_FILE = PROMPT_DIR / "core-v1.md"
 WEB_PROMPT_FILE = PROMPT_DIR / "web-v1.md"
 RECOMMEND_PROMPT_FILE = PROMPT_DIR / "recommend-v1.md"   # D-053, attached with model picks
 INTRO_PROMPT_FILE = PROMPT_DIR / "intro-v1.md"           # D-055, sending messages for the member
+SQL_PROMPT_FILE = PROMPT_DIR / "sql-v1.md"               # D-067, attached with query_members
 # TUNABLE(1,500 characters ~ 250 words: the rules ask for under 150 words, so this only stops a
 #   runaway draft. Symptom wrong: members approve drafts the cap would have cut -> raise.)
 MAX_INTRO_CHARS = 1500
@@ -554,9 +557,11 @@ def member_words(messages) -> list[str]:
     return words
 
 
-def base_prompt(web_enabled: bool = WEB_SEARCH_ENABLED, model_picks: bool = MODEL_PICKS) -> str:
+def base_prompt(web_enabled: bool = WEB_SEARCH_ENABLED, model_picks: bool = MODEL_PICKS,
+                sql_enabled: bool = False) -> str:
     """The agent's fixed instructions (the asker is added per request). One assembly, also used
-    by eval/split_needs.py so recorded search wording mirrors the prompt the product runs."""
+    by eval/split_needs.py so recorded search wording mirrors the prompt the product runs.
+    sql_enabled defaults off so callers that predate D-067 keep their exact prompt bytes."""
     def read(path):
         return path.read_text(encoding="utf-8").replace("\r\n", "\n").strip()
     core = read(PROMPT_FILE).format(refusal_string=REFUSAL_STRING)
@@ -565,15 +570,43 @@ def base_prompt(web_enabled: bool = WEB_SEARCH_ENABLED, model_picks: bool = MODE
         core += "\n\n" + read(RECOMMEND_PROMPT_FILE)
     if web_enabled:
         core += "\n\n" + read(WEB_PROMPT_FILE)
+    if sql_enabled:
+        core += "\n\n" + read(SQL_PROMPT_FILE)
     return core
 
 
+def facts_ready(conn) -> bool:
+    """member_facts exists and holds rows (D-067: no tool over an empty table)."""
+    try:
+        row = conn.execute("SELECT to_regclass('member_facts') IS NOT NULL").fetchone()
+        return bool(row[0]) and bool(conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM member_facts)").fetchone()[0])
+    except psycopg.Error:
+        return False
+
+
+QUERY_MEMBERS_DOC = (
+    "Run ONE read-only SQL SELECT over facts taken from every member's profile, for hard "
+    "conditions (place, industry, company size, founder / funding / exit, education) and for "
+    "counts or full lists. Not for experience or skills: use find_members for those. Postgres "
+    "syntax; only this table can be read; at most " + str(facts.MAX_ROWS) + " rows come back.\n\n"
+    + facts.VIEW_DOC + "\n\nArgs:\n    sql: one SELECT statement over " + facts.VIEW + ".")
+
+
 def build_agent(emb, conn, resolver, checkpointer, model=None, web_enabled=WEB_SEARCH_ENABLED,
-                model_picks=MODEL_PICKS, outbox=None, fact_checker=None):
+                model_picks=MODEL_PICKS, outbox=None, fact_checker=None, sql_enabled=None,
+                reader=None):
     """One compiled agent serves every member; who is asking arrives as runtime context.
     `outbox` receives approved messages (D-055); tests pass outbox.MemoryOutbox.
-    `fact_checker` reads each draft against the two dossiers (D-057); tests pass a stub."""
-    core = base_prompt(web_enabled, model_picks)
+    `fact_checker` reads each draft against the two dossiers (D-057); tests pass a stub.
+    `sql_enabled` None = on when tools.SQL_TOOL_ENABLED and member_facts has rows (D-067);
+    `reader` runs those queries (facts.Reader, read-only role); tests pass a stub."""
+    if sql_enabled is None:
+        sql_enabled = SQL_TOOL_ENABLED and facts_ready(conn)
+        if SQL_TOOL_ENABLED and not sql_enabled:
+            log.warning("query_members off: member_facts is empty (scripts/extract_facts.py)")
+    reader = reader or (facts.Reader() if sql_enabled else None)
+    core = base_prompt(web_enabled, model_picks, sql_enabled)
     outbox = outbox if outbox is not None else PostgresOutbox(conn)
     fact_checker = fact_checker or factcheck.check
     dossiers: dict[str, str] = {}
@@ -756,6 +789,11 @@ def build_agent(emb, conn, resolver, checkpointer, model=None, web_enabled=WEB_S
                     "published": e.published, "text": e.snippet} for e in out["results"]]
         return _dump({"ok": True, "note": WEB_NOTE, "results": results})
 
+    @tool(description=QUERY_MEMBERS_DOC)
+    def query_members(sql: str, runtime: ToolRuntime) -> str:
+        # The asker is hidden by the view, from runtime context -- never from the model's SQL.
+        return _dump(reader.query(sql, asker=runtime.context.person_id))
+
     @dynamic_prompt
     def system_prompt(request: ModelRequest) -> str:
         a: Asker = request.runtime.context
@@ -832,7 +870,7 @@ def build_agent(emb, conn, resolver, checkpointer, model=None, web_enabled=WEB_S
     return create_agent(
         model,
         tools=[find_members, get_person_evidence, send_intro]
-        + ([web_search] if web_enabled else []),
+        + ([web_search] if web_enabled else []) + ([query_members] if sql_enabled else []),
         middleware=[system_prompt, finish_reply, approval, DropOldSearchResults(),
                     ModelCallLimitMiddleware(run_limit=MODEL_CALL_LIMIT, exit_behavior="end")],
         context_schema=Asker,
@@ -1042,6 +1080,8 @@ def step_status(tool_calls, asker: Asker) -> str:
             members.append(args.get("criterion", ""))
         elif c["name"] == "send_intro":             # D-057: checked before the card
             steps.append("Checking the draft against their profile")
+        elif c["name"] == "query_members":           # D-067
+            steps.append("Looking through member details")
         elif c["name"] == "get_person_evidence":
             refs = {str(r).strip().lower() for r in args.get("person_refs") or []}
             mine = {asker.person_id.lower(), asker.name.strip().lower()}
@@ -1744,4 +1784,41 @@ if __name__ == "__main__":
     assert n == 1, "a 'should I' question not about their business gets no members"
     print("28. narration at the edges of kept text goes; 'dossier' shows as 'profile'; a "
           "'should I' reply naming nobody gets members added")
+
+    # 29 -- D-067 query_members: attached only when switched on; the asker comes from runtime
+    # context (never the model's SQL); a member the SQL returned may be named; the status says
+    # what is happening; the tool and its prompt section are absent when off.
+    class StubReader:
+        def __init__(self):
+            self.calls = []
+
+        def query(self, sql, asker):
+            self.calls.append((sql, asker))
+            return {"ok": True, "columns": ["person_id", "name"], "row_count": 1,
+                    "truncated": False, "rows": [{"person_id": other,
+                                                  "name": resolver.name_of[other]}]}
+    stub = StubReader()
+    sql = f"SELECT person_id, name FROM {facts.VIEW} WHERE region ILIKE 'texas'"
+    script = [AIMessage(content="", tool_calls=[{"name": "query_members", "id": "q29",
+                                                 "args": {"sql": sql}}]),
+              AIMessage(content=f"{resolver.name_of[other]} is based in Texas "
+                                f"[profile: {resolver.name_of[other]}].")]
+    model = Scripted(messages=iter(script))
+    sql_agent = build_agent(emb, conn, resolver, InMemorySaver(), model=model, web_enabled=False,
+                            sql_enabled=True, reader=stub)
+    cfg = {"configurable": {"thread_id": "sql29"}}
+    sql_agent.invoke({"messages": [{"role": "user", "content": "Who is based in Texas?"}]},
+                     config=cfg, context=asker)
+    msgs = sql_agent.get_state(cfg).values["messages"]
+    assert stub.calls == [(sql, me)], stub.calls
+    assert resolver.name_of[other] in _text(msgs[-1]), _text(msgs[-1])
+    assert step_status([{"name": "query_members", "id": "x", "args": {"sql": sql}}], asker) == \
+        "Looking through member details"
+    assert "query_members" in base_prompt(False, False, True)
+    assert "query_members" not in base_prompt(False, False, False)
+    off = build_agent(emb, conn, resolver, InMemorySaver(), model=Scripted(messages=iter([])),
+                      web_enabled=False, sql_enabled=False)
+    assert "query_members" not in off.get_graph().nodes["tools"].data.tools_by_name, "tool leaked"
+    print("29. query_members: asker from context, SQL-returned member may be named, status "
+          "line, tool + prompt only when on")
     print("agent self-check passed")

@@ -9,6 +9,7 @@
 numpy==2.5.1
 psycopg[binary]==3.3.4          # Postgres driver (psycopg 3)
 pgvector==0.5.0                 # vector type + register_vector
+sqlglot==30.41.0                # checks the agent's SQL before it runs (D-067, src/facts.py)
 
 # --- Embedder (local nomic-embed-text-v1.5, D-008/D-015) ---
 sentence-transformers==5.6.0
