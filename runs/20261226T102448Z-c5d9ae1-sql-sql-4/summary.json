@@ -1,0 +1,30 @@
+{
+  "questions": [
+    {
+      "id": "sql-4",
+      "kind": "mix-is-there-anyone",
+      "result": "needs_grading",
+      "detail": "no match said first; grade how the 4 offered member(s) are described (what their profile shows, never the match)",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 4,
+      "says_none_first": true,
+      "named_wrong_candidates": 4,
+      "named_other": 0,
+      "named_near_miss": 0,
+      "grounded": true,
+      "cost_usd": 0.01938,
+      "judge_usd": 0.00821,
+      "turn_s": 4.71
+    }
+  ],
+  "results": {
+    "pass": 0,
+    "fail": 0,
+    "needs_grading": 1,
+    "error": 0
+  },
+  "cost_usd": 0.0194
+}

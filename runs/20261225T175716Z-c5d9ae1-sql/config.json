@@ -1,0 +1,12 @@
+{
+  "run_id": "20261225T175716Z-c5d9ae1-sql",
+  "git_sha": "c5d9ae1",
+  "tree_clean": true,
+  "model": "claude-haiku-4-5",
+  "sql": true,
+  "web": false,
+  "questions_sha": "2176681629d7",
+  "prompt_sha": "815c17b135a3",
+  "extractor": "facts-v2",
+  "ceiling_usd": 0.4
+}

@@ -66,3 +66,4 @@ scripts/pseudonymize.py
 # --- Judge-calibration artifacts: embed verbatim report text + real names. Keep private. ---
 calibration/
 eval/calibration_injected.jsonl
+eval/sql_answer_keys.jsonl

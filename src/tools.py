@@ -31,6 +31,7 @@ import sys
 from datetime import datetime, timezone
 
 sys.path.insert(0, "src")
+import psycopg
 import store  # noqa: E402
 from aliases import alias_stop_terms, build_company_index  # noqa: E402
 import hybrid  # noqa: E402
@@ -116,6 +117,21 @@ def build_resolver(conn) -> Resolver:
         companies=companies,
         company_stop_terms=alias_stop_terms(companies, texts),
     )
+
+
+def roles_of(conn, person_ids: list[str]) -> dict[str, dict]:
+    """Each member's current title and company from member_facts (D-072): a quote-checked value,
+    so a members-search result names the right company instead of leaving the model to fill it
+    in (the SQL eval caught invented employers, 2026-12-26). Empty when the table is not there."""
+    if not person_ids:
+        return {}
+    try:
+        rows = conn.execute("SELECT person_id, current_title, current_company FROM member_facts "
+                            "WHERE person_id = ANY(%s)", (list(person_ids),)).fetchall()
+    except psycopg.errors.UndefinedTable:
+        return {}
+    return {pid: {k: v for k, v in (("title", title), ("company", company)) if v}
+            for pid, title, company in rows if title or company}
 
 
 class Toolbox:
@@ -295,12 +311,14 @@ class Toolbox:
             ranked = sorted(per_person.items(), key=lambda kv: -max(e.score for e in kv[1]))
             considered = len(per_person)
 
+        roles = roles_of(self.conn, [pid for pid, _ in ranked[:limit]])
         members = [
             {
                 "person_id": pid,
                 "name": self.resolver.name_of[pid],
                 "best_score": round(max(e.score for e in items), 4),
                 "snippets": items,
+                **({"role": roles[pid]} if pid in roles else {}),
             }
             for pid, items in ranked[:limit]
         ]

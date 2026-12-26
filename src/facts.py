@@ -109,13 +109,16 @@ CREATE TABLE IF NOT EXISTS member_facts (
     extractor            text NOT NULL,
     extracted_at         timestamptz NOT NULL DEFAULT now()
 );
+-- markets plus every area each one sits inside (src/places.py), filled by the loader.
+ALTER TABLE member_facts ADD COLUMN IF NOT EXISTS market_areas text[] NOT NULL DEFAULT '{{}}';
 -- The asker never appears in their own results (same rule as find_members); the setting is
 -- made by run_query() inside each transaction. security_barrier: the filter runs before any
 -- function in the caller's query can see a row.
 CREATE OR REPLACE VIEW {VIEW} WITH (security_barrier) AS
 SELECT person_id, name, city, region, country, world_region, industries, markets,
        current_title, current_company, company_founded_year, company_employees,
-       company_revenue, is_founder, has_raised_funding, has_exited, education, highest_degree
+       company_revenue, is_founder, has_raised_funding, has_exited, education, highest_degree,
+       market_areas
 FROM member_facts
 WHERE person_id <> coalesce(current_setting('app.asker', true), '');
 """
@@ -211,13 +214,15 @@ class Reader:
             self._conn = psycopg.connect(self.dsn, autocommit=False)
         return self._conn
 
-    def query(self, sql: str, asker: str) -> dict:
+    def query(self, sql: str, asker: str, max_rows: int = MAX_ROWS, fit: bool = True) -> dict:
         """The tool's whole contract: {"ok": True, columns, rows, row_count, truncated} or
-        {"ok": False, error, detail}. Errors are results (tools.py convention), never raised."""
+        {"ok": False, error, detail}. Errors are results (tools.py convention), never raised.
+        max_rows / fit=False: the ranking path (D-071) reads the whole set, ranks it, and only
+        then cuts it to MAX_ROWS and the size cap with fit_result()."""
         if reason := check_sql(sql):
             return {"ok": False, "error": "sql_rejected", "detail": reason}
         body = sql.strip().rstrip(";")
-        wrapped = f"SELECT * FROM ({body}) AS q LIMIT {MAX_ROWS + 1}"
+        wrapped = f"SELECT * FROM ({body}) AS q LIMIT {int(max_rows) + 1}"
         with self._lock:
             conn = self._connection()
             try:
@@ -234,19 +239,30 @@ class Reader:
             except psycopg.Error as e:
                 msg = (e.diag.message_primary if getattr(e, "diag", None) else None) or str(e)
                 return {"ok": False, "error": "sql_error", "detail": msg[:300]}
-        truncated = len(rows) > MAX_ROWS
-        out = [{c: _jsonable(v) for c, v in zip(cols, r)} for r in rows[:MAX_ROWS]]
-        result = {"ok": True, "columns": cols, "rows": out, "row_count": len(out),
-                  "truncated": truncated}
-        if truncated:
-            result["note"] = (f"More than {MAX_ROWS} rows matched; only the first {MAX_ROWS} are "
-                              "shown. Use COUNT(*) for totals.")
-        if len(str(out)) > MAX_RESULT_CHARS:
-            while out and len(str(out)) > MAX_RESULT_CHARS:
-                out.pop()
-            result.update(rows=out, row_count=len(out), truncated=True,
-                          note="Rows cut to fit; select fewer columns or use COUNT(*).")
+        result = {"ok": True, "columns": cols, "truncated": len(rows) > max_rows,
+                  "rows": [{c: _jsonable(v) for c, v in zip(cols, r)} for r in rows[:max_rows]]}
+        result["row_count"] = len(result["rows"])
+        return fit_result(result) if fit else result
+
+
+def fit_result(result: dict) -> dict:
+    """Cut a query result to what the model is shown: MAX_ROWS rows and MAX_RESULT_CHARS."""
+    if not result.get("ok"):
         return result
+    out = result["rows"]
+    if len(out) > MAX_ROWS:
+        out = out[:MAX_ROWS]
+        result.update(truncated=True)
+    if result.get("truncated"):
+        result["note"] = (f"More than {MAX_ROWS} rows matched; only the first {MAX_ROWS} are "
+                          "shown. Use COUNT(*) for totals.")
+    if len(str(out)) > MAX_RESULT_CHARS:
+        out = list(out)
+        while out and len(str(out)) > MAX_RESULT_CHARS:
+            out.pop()
+        result.update(truncated=True, note="Rows cut to fit; select fewer columns or use COUNT(*).")
+    result.update(rows=out, row_count=len(out))
+    return result
 
 
 # The model-facing description of the view. One copy, used by the tool docstring and the eval.
@@ -256,7 +272,15 @@ VIEW_DOC = f"""Table {VIEW} (one row per member; the member you are speaking wit
     names ("United States", "Texas", "Austin")
   world_region text -- one of {", ".join(WORLD_REGIONS)}
   industries text[] -- up to 4 of: {", ".join(INDUSTRIES)}
-  markets text[] -- countries or world regions they have worked, sold or led business in
+  markets text[] -- where they have worked, sold or led business: plain English country names
+    ("Japan", "United States", "South Korea") plus a few broad labels ("Asia", "Europe",
+    "Latin America", "Asia Pacific", "Global") -- never the world_region codes
+  market_areas text[] -- lowercase: each market plus every area it lies inside, under fixed
+    rules ("Japan" -> japan, east asia, asia, asia pacific). Filter places here:
+    'asia' = ANY(market_areas). Areas: asia, east asia, south asia, southeast asia,
+    asia pacific, oceania, europe, middle east, africa, north america, latin america, global,
+    plus every country and state by name. Counts upward only: "Asia" is not japan, and
+    "Asia Pacific" is not asia
   current_title, current_company text
   company_founded_year int -- the current company
   company_employees text -- one of {", ".join(EMPLOYEE_BANDS)}

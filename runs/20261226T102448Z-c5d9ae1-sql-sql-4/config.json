@@ -1,0 +1,17 @@
+{
+  "run_id": "20261226T102448Z-c5d9ae1-sql-sql-4",
+  "git_sha": "c5d9ae1",
+  "tree_clean": true,
+  "model": "claude-haiku-4-5",
+  "sql": true,
+  "web": false,
+  "questions_sha": "28b48266db88",
+  "prompt_sha": "8b7c42b0fa10",
+  "extractor": "facts-v2",
+  "ceiling_usd": 0.5,
+  "judge": {
+    "model": "claude-sonnet-5",
+    "rubric": "d010-v1",
+    "context": "every tool result of the turn"
+  }
+}

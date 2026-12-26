@@ -58,6 +58,7 @@ from typing_extensions import Annotated, NotRequired
 
 import factcheck
 import facts
+import places
 import hybrid
 import store
 from contracts import REFUSAL_STRING
@@ -72,7 +73,7 @@ PROMPT_FILE = PROMPT_DIR / "core-v1.md"
 WEB_PROMPT_FILE = PROMPT_DIR / "web-v1.md"
 RECOMMEND_PROMPT_FILE = PROMPT_DIR / "recommend-v1.md"   # D-053, attached with model picks
 INTRO_PROMPT_FILE = PROMPT_DIR / "intro-v1.md"           # D-055, sending messages for the member
-SQL_PROMPT_FILE = PROMPT_DIR / "sql-v1.md"               # D-067, attached with query_members
+SQL_PROMPT_FILE = PROMPT_DIR / "sql-v4.md"         # D-067/D-071/D-072/D-074, attached with query_members
 # TUNABLE(1,500 characters ~ 250 words: the rules ask for under 150 words, so this only stops a
 #   runaway draft. Symptom wrong: members approve drafts the cap would have cut -> raise.)
 MAX_INTRO_CHARS = 1500
@@ -206,6 +207,7 @@ def _model_view(result: dict) -> str:
         return _dump(result)
     if "members" in result:
         people = [{"person_id": m["person_id"], "name": m["name"],
+                   **({"role": m["role"]} if m.get("role") else {}),
                    "passages": [_passage(s) for s in m["snippets"]]} for m in result["members"]]
         # D-053: an unranked candidate list says so, or the model would read it as best-first.
         extra = {k: result[k] for k in ("order", "note") if k in result}
@@ -590,7 +592,83 @@ QUERY_MEMBERS_DOC = (
     "conditions (place, industry, company size, founder / funding / exit, education) and for "
     "counts or full lists. Not for experience or skills: use find_members for those. Postgres "
     "syntax; only this table can be read; at most " + str(facts.MAX_ROWS) + " rows come back.\n\n"
-    + facts.VIEW_DOC + "\n\nArgs:\n    sql: one SELECT statement over " + facts.VIEW + ".")
+    + facts.VIEW_DOC + "\n\nArgs:\n    sql: one SELECT statement over " + facts.VIEW + "; select "
+    "person_id and name whenever members are listed.\n    rank_for: when the reply will list "
+    "members, what the member is trying to do, in plain words (\"start a business in Japan\"). "
+    "Rows then come back ordered by fit to the member asking (D-071). Pass the same words again "
+    "to page through the same list.")
+# TUNABLE(rank up to 300 rows: more than the whole network (268), so a ranked list is never
+#   ranked over an arbitrary slice. Symptom wrong: the network grows past it -> the ranking note
+#   says rows were left unranked; raise it or rank inside SQL)
+RANK_POOL = 300
+# TUNABLE(evidence for the first 5 rows = the five-name cap of D-071: the people the reply will
+#   name. Symptom wrong: "show me more" replies with no reasons -> the re-run carries the next
+#   page's evidence only if the cap moves with the page; revisit with paging tests)
+SHOW_N = 5
+FACT_FIELDS = ("city", "region", "country", "world_region", "industries", "markets",
+               "current_title", "current_company", "company_founded_year", "company_employees",
+               "company_revenue", "is_founder", "has_raised_funding", "has_exited", "education",
+               "highest_degree")
+YES_NO = ("is_founder", "has_raised_funding", "has_exited")
+PLACES = ("city", "region", "country", "world_region", "markets", "market_areas")
+LINK_NOTE = ("The yes/no columns are not tied to places or companies: has_exited says nothing "
+             "about where the exit happened, has_raised_funding nothing about which company. "
+             "These rows are candidates. Their profiles were already searched for the member's "
+             "whole question: each person's `passage` is the closest part. If the question ties "
+             "the facts together (an exit IN a place, money raised BY a company), name someone "
+             "as a match only when their passage or fact_quotes show that link. If nobody's "
+             "does, open by saying you could not find anyone who matches, then offer up to "
+             "three people worth talking to, saying only what their profile does show. If the "
+             "question just needs both facts true (founders based in California), the rows "
+             "answer it as they stand.")
+# TUNABLE(profile-check up to 10 candidates of a yes/no + place query, D-074: local search, no
+#   API cost, ~600 chars each. Symptom wrong: a real match sits below the 10th row and is never
+#   checked -> rank first (rank_for) or raise; or results hit the size cap -> lower)
+LINK_CHECK_N = 10
+
+# D-075: an exit or a raise happens SOMEWHERE, and the columns cannot say where; the model was
+# told so 4 runs of 4 and still answered "yes". So code decides: a candidate is confirmed only
+# when ONE line of their profile has both the event and the place asked (or a place inside it,
+# from places.py). "Founders based in X" is not an event, so is_founder is left alone.
+# TUNABLE(event words per column. Symptom wrong: a profile line states the event in other words
+#   ("was bought by", "floated") and the person shows as not confirmed -> add the word; or a
+#   word that is not the event ("sale" in "sales leader") confirms a non-match -> tighten)
+EVENT_WORDS = {
+    "has_exited": re.compile(r"\b(?:exit(?:ed|s)?|sold|sale of|acquired|acquisition of|merg(?:ed|er)|"
+                             r"ipo|went public|listed on)\b", re.I),
+    "has_raised_funding": re.compile(r"\b(?:rais(?:ed|ing)|funding round|seed round|series [a-e]|"
+                                     r"venture|investors?|backed by)\b", re.I),
+}
+NO_LINK = ("NO MATCH: no candidate's profile has one line that states both the {event} and "
+           "{place}. Your first sentence says you could not find anyone who {asked}. Then offer "
+           "up to three of these candidates as people worth talking to, each with only what their "
+           "profile shows, never the match itself.")
+SOME_LINK = ("Only these are confirmed (their profile line states both the {event} and {place}): "
+             "{names}. Name only them as matches; the others are not confirmed.")
+
+
+def link_check(sql: str, texts: dict[str, str], name_of: dict[str, str]) -> dict | None:
+    """-> {event, place, confirmed: [{person_id, name, line}], not_confirmed: [names]} for a query
+    that pairs an event column with a known place; None when it does not (nothing to check)."""
+    events = [c for c in EVENT_WORDS if re.search(rf"\b{c}\b", sql, re.I)]
+    asked = [places.norm(v) for v in re.findall(r"'([^']+)'", sql)]
+    asked = [a for a in asked if a in places.PARENTS and a != "global"]
+    if not events or not asked:
+        return None
+    terms = sorted({p for a in asked for p in places.members_in(a)}, key=len, reverse=True)
+    place_rx = re.compile(r"\b(?:" + "|".join(re.escape(x) for x in terms) + r")\b", re.I)
+    confirmed, rest = [], []
+    for pid, text in texts.items():
+        line = next((ln.strip() for ln in text.splitlines() if place_rx.search(ln)
+                     and all(EVENT_WORDS[e].search(ln) for e in events)), None)
+        if line:
+            confirmed.append({"person_id": pid, "name": name_of.get(pid, pid), "line": line[:400]})
+        else:
+            rest.append(name_of.get(pid, pid))
+    noun = {"has_exited": "exit", "has_raised_funding": "funding round"}
+    return {"event": " and ".join(noun[e] for e in events),
+            "place": " or ".join(a.title() for a in asked), "confirmed": confirmed,
+            "not_confirmed": rest}
 
 
 def build_agent(emb, conn, resolver, checkpointer, model=None, web_enabled=WEB_SEARCH_ENABLED,
@@ -639,7 +717,10 @@ def build_agent(emb, conn, resolver, checkpointer, model=None, web_enabled=WEB_S
                      exclude_person_ids: list[str] | None = None,
                      within_person_ids: list[str] | None = None) -> str:
         """Discover members of the network who match a criterion (an industry, an experience,
-        a company, a deal). The member you are speaking with is never included.
+        a company, a deal). The member you are speaking with is never included. Each member
+        comes with `role` (current title and company, checked against their profile) when
+        known: use it to say what someone does, and never name a company that is not in their
+        role or passages.
 
         Args:
             criterion: what to look for, in plain words.
@@ -790,9 +871,96 @@ def build_agent(emb, conn, resolver, checkpointer, model=None, web_enabled=WEB_S
         return _dump({"ok": True, "note": WEB_NOTE, "results": results})
 
     @tool(description=QUERY_MEMBERS_DOC)
-    def query_members(sql: str, runtime: ToolRuntime) -> str:
+    def query_members(sql: str, runtime: ToolRuntime, rank_for: str | None = None) -> str:
         # The asker is hidden by the view, from runtime context -- never from the model's SQL.
-        return _dump(reader.query(sql, asker=runtime.context.person_id))
+        me = runtime.context.person_id
+        if not (rank_for and rank_for.strip()):
+            res, found = reader.query(sql, asker=me), None
+        else:
+            res, found = ranked_rows(reader.query(sql, asker=me, max_rows=RANK_POOL, fit=False),
+                                     rank_for, runtime.context)
+        if links_facts(sql) and res.get("ok") and "person_id" in res.get("columns", []):
+            # D-074: the prompt asked for a profile check before naming anyone on these; the
+            # model skipped it 3 runs of 3, so the tool does it -- on the member's own question.
+            ids = [r["person_id"] for r in res["rows"][:LINK_CHECK_N]]
+            box = Toolbox(emb, conn, resolver, asker=me, model_picks=False)
+            found = box.find_members(_last_user_text(runtime) or rank_for or sql,
+                                     within_person_ids=ids, top=len(ids))
+            res = with_evidence(res, sql, found, n=len(ids))
+            every = [r["person_id"] for r in res["rows"]]
+            texts = dict(conn.execute("SELECT person_id, text FROM chunks WHERE chunk_scheme = "
+                                      "'whole_doc' AND person_id = ANY(%s)", (every,)).fetchall())
+            check = link_check(sql, texts, resolver.name_of)
+            if check:
+                res["link_check"] = check
+                words = {"event": check["event"], "place": check["place"]}
+                # The check's verdict replaces the general notes (link + ranking): run 5 got
+                # both, and "show five" sat next to "offer up to three".
+                act = {"exit": "exited a company", "funding round": "raised funding"}
+                asked = " and ".join(act.get(e, e) for e in check["event"].split(" and "))
+                res["note"] = (NO_LINK.format(asked=f"{asked} in {check['place']}", **words)
+                               if not check["confirmed"] else
+                               SOME_LINK.format(names=", ".join(c["name"] for c in check["confirmed"]),
+                                                **words))
+            return _dump(res)
+        return _dump(with_evidence(res, sql, found))
+
+    def links_facts(sql: str) -> bool:
+        return any(re.search(rf"\b{f}\b", sql, re.I) for f in YES_NO) and \
+            any(re.search(rf"\b{f}\b", sql, re.I) for f in PLACES)
+
+    def with_evidence(res: dict, sql: str, found: dict | None = None, n: int = SHOW_N) -> dict:
+        """D-072: what the reply may say about each person it names. For the first SHOW_N rows:
+        their quote-checked title and company, the quotes behind every fact the query used, and
+        (on a ranked list) the profile passage that ranked them. The model writes "why they fit"
+        from this, not from memory (the SQL eval caught invented employers)."""
+        if not res.get("ok") or "person_id" not in res.get("columns", []):
+            return res
+        ids = [r["person_id"] for r in res["rows"][:n]]
+        used = [f for f in FACT_FIELDS if re.search(rf"\b{f}\b", sql, re.I)]
+        if re.search(r"\bmarket_areas\b", sql, re.I) and "markets" not in used:
+            used.append("markets")  # market_areas is computed from markets: same quotes
+        rows = {pid: (title, company, src or {}) for pid, title, company, src in conn.execute(
+            "SELECT person_id, current_title, current_company, sources FROM member_facts "
+            "WHERE person_id = ANY(%s)", (ids,)).fetchall()}
+        best = {m["person_id"]: m["snippets"][0] for m in (found or {}).get("members", [])
+                if m.get("snippets")}
+        ev = []
+        for pid in ids:
+            title, company, src = rows.get(pid, (None, None, {}))
+            item = {"person_id": pid, "name": resolver.name_of.get(pid, pid),
+                    "role": {k: v for k, v in (("title", title), ("company", company)) if v},
+                    "fact_quotes": {f: src[f] for f in used if src.get(f)}}
+            if pid in best:
+                item["passage"] = _passage(best[pid])["text"]
+            ev.append(item)
+        res["evidence"] = ev
+        if links_facts(sql):
+            res["note"] = (res.get("note", "") + " " + LINK_NOTE).strip()
+        return res
+
+    def ranked_rows(res: dict, rank_for: str, a: "Asker") -> dict:
+        """D-071: the whole matching set ordered by fit to the asker -- the members search run
+        person by person inside the set (no one drops out by losing a global race), on the
+        asker's own industry plus what they want. Deterministic: the same query and words give
+        the same order, which is what lets "show me more" page through it."""
+        if not res.get("ok") or "person_id" not in res["columns"] or res["row_count"] < 2:
+            if res.get("ok") and "person_id" not in res["columns"]:
+                res["note"] = "Not ranked: select person_id to rank members."
+            return facts.fit_result(res), None
+        criterion = anchored(rank_for.strip(), a.industry)
+        box = Toolbox(emb, conn, resolver, asker=a.person_id, model_picks=False)
+        ids = [r["person_id"] for r in res["rows"]]
+        found = box.find_members(criterion, within_person_ids=ids, top=len(ids))
+        order = {m["person_id"]: i for i, m in enumerate(found.get("members", []))}
+        res["rows"] = sorted(res["rows"], key=lambda r: order.get(r["person_id"], len(order)))
+        total = res["row_count"]
+        res = facts.fit_result(res)
+        res.update(ranked_by=criterion, total=total,
+                   note=(res.get("note", "") + " Ranked by fit to the member asking: show the "
+                         "first five, give the total, offer the next five or a narrowing "
+                         "question.").strip())
+        return res, found
 
     @dynamic_prompt
     def system_prompt(request: ModelRequest) -> str:
@@ -1792,7 +1960,7 @@ if __name__ == "__main__":
         def __init__(self):
             self.calls = []
 
-        def query(self, sql, asker):
+        def query(self, sql, asker, max_rows=None, fit=True):
             self.calls.append((sql, asker))
             return {"ok": True, "columns": ["person_id", "name"], "row_count": 1,
                     "truncated": False, "rows": [{"person_id": other,
@@ -1821,4 +1989,85 @@ if __name__ == "__main__":
     assert "query_members" not in off.get_graph().nodes["tools"].data.tools_by_name, "tool leaked"
     print("29. query_members: asker from context, SQL-returned member may be named, status "
           "line, tool + prompt only when on")
+
+    # 30 -- D-071 ranked lists: with rank_for, rows come back in the order the person-scoped
+    # members search gives for "<asker industry>; <rank_for>", the same order on a re-run (paging),
+    # with the total; without person_id nothing is ranked; the cut to MAX_ROWS happens AFTER.
+    pool = [p for p in sorted(resolver.name_of) if p != me][:8]
+
+    class ListReader:
+        def query(self, sql, asker, max_rows=None, fit=True):
+            res = {"ok": True, "columns": ["person_id", "name"], "truncated": False,
+                   "rows": [{"person_id": p, "name": resolver.name_of[p]} for p in pool]}
+            res["row_count"] = len(res["rows"])
+            return facts.fit_result(res) if fit else res
+    want = "start a manufacturing business in Mexico"
+
+    def ranked_once(thread, sql=f"SELECT person_id, name FROM {facts.VIEW}"):
+        call = {"name": "query_members", "id": f"r30{thread}",
+                "args": {"sql": sql, "rank_for": want}}
+        a30 = build_agent(emb, conn, resolver, InMemorySaver(),
+                          model=Scripted(messages=iter([AIMessage(content="", tool_calls=[call]),
+                                                        AIMessage(content="Here are five.")])),
+                          web_enabled=False, sql_enabled=True, reader=ListReader())
+        cfg30 = {"configurable": {"thread_id": f"sql30{thread}"}}
+        a30.invoke({"messages": [{"role": "user", "content": "Who can help?"}]}, config=cfg30,
+                   context=asker)
+        tm = [m for m in a30.get_state(cfg30).values["messages"] if isinstance(m, ToolMessage)]
+        return json.loads(_text(tm[-1]))
+    r1, r2 = ranked_once("a"), ranked_once("b")
+    expected = [m["person_id"] for m in Toolbox(emb, conn, resolver, asker=me).find_members(
+        anchored(want, asker.industry), within_person_ids=pool, top=len(pool))["members"]]
+    got = [r["person_id"] for r in r1["rows"]]
+    assert got == expected and sorted(got) == sorted(pool), (got, expected)
+    assert [r["person_id"] for r in r2["rows"]] == got, "same query, same words -> same order"
+    assert r1["total"] == len(pool) and r1["ranked_by"] == anchored(want, asker.industry), r1
+    # D-072: evidence for the five the reply will name, in the same order, with the passage
+    # that ranked them and their quote-checked role; quotes for the facts the query used; a
+    # yes/no fact next to a place gets the not-linked note.
+    ev = r1["evidence"]
+    assert [e["person_id"] for e in ev] == got[:SHOW_N] and all(e.get("passage") for e in ev), ev
+    assert "not tied to places" not in r1.get("note", ""), r1.get("note")
+    r3 = ranked_once("c", f"SELECT person_id, name FROM {facts.VIEW} WHERE has_exited AND "
+                          "'Australia' = ANY(markets)")
+    assert r3["note"].startswith(("NO MATCH", "Only these are confirmed")) and \
+        "link_check" in r3, r3["note"]                  # D-075 verdict replaces the general note
+    # D-074: on a yes/no + place query the tool itself searches the candidates' profiles for the
+    # member's question (here "Who can help?"), up to LINK_CHECK_N, each with a passage.
+    assert len(r3["evidence"]) == min(LINK_CHECK_N, len(pool)), len(r3["evidence"])
+    assert all(e.get("passage") for e in r3["evidence"]), r3["evidence"]
+    assert "could not find anyone" in r3["note"], r3["note"]
+    # D-075: the code decides the link for events (exit, raise) + place, line by line.
+    names = {"p1": "One", "p2": "Two", "p3": "Three"}
+    q = "SELECT person_id FROM v WHERE has_exited AND 'australia' = ANY(market_areas)"
+    lc = link_check(q, {"p1": "* Sold Acme to Beta in 2019.\n* Board member in Sydney.",
+                        "p2": "* Led the sale of Viagen, a Queensland biotech, in 2015.",
+                        "p3": "* Global sales leader; worked in Australia."}, names)
+    assert [c["name"] for c in lc["confirmed"]] == ["Two"], lc     # same line, a state inside
+    assert set(lc["not_confirmed"]) == {"One", "Three"}, lc        # two lines; "sales" != sale
+    assert link_check("SELECT 1 FROM v WHERE is_founder AND region ILIKE 'california'", {}, {}) \
+        is None, "founders based somewhere: not an event, not checked"
+    assert link_check("SELECT 1 FROM v WHERE has_exited AND 'global' = ANY(market_areas)", {},
+                      {}) is None, "'global' is not a place to check"
+    quoted = [e for e in r3["evidence"] if e["fact_quotes"]]
+    assert all(set(e["fact_quotes"]) <= {"has_exited", "markets"} for e in quoted), quoted
+    r4 = ranked_once("d", f"SELECT person_id, name FROM {facts.VIEW} WHERE "
+                          "'asia' = ANY(market_areas)")
+    assert any("markets" in e["fact_quotes"] for e in r4["evidence"]), \
+        "a market_areas filter brings the markets quote it was computed from"
+    role_rows = conn.execute("SELECT person_id FROM member_facts WHERE current_company IS NOT "
+                             "NULL AND person_id = ANY(%s)", (pool,)).fetchall()
+    found = Toolbox(emb, conn, resolver, asker=me).find_members(want, within_person_ids=pool,
+                                                                top=len(pool))["members"]
+    assert {m["person_id"] for m in found if m.get("role", {}).get("company")} == \
+        {r[0] for r in role_rows}, "members search carries the facts-table role"
+    assert '"role"' in _model_view({"ok": True, "members": found}) or not role_rows
+    many = {"ok": True, "columns": ["person_id"], "truncated": False,
+            "rows": [{"person_id": str(i)} for i in range(facts.MAX_ROWS + 10)]}
+    many["row_count"] = len(many["rows"])
+    cut = facts.fit_result(many)
+    assert cut["row_count"] == facts.MAX_ROWS and cut["truncated"], cut["row_count"]
+    assert "rank_for" in QUERY_MEMBERS_DOC and "market_areas" in base_prompt(False, False, True)
+    print("30. ranked lists: fit-to-asker order, stable on re-run (paging), total given, cut "
+          "to the row cap after ranking; evidence + role for the five shown, not-linked note")
     print("agent self-check passed")

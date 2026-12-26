@@ -1,0 +1,114 @@
+{
+  "questions": [
+    {
+      "id": "sql-1",
+      "kind": "one-condition",
+      "result": "pass",
+      "detail": "",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 5,
+      "ref_n": 22,
+      "sql_n": 22,
+      "sql_match": true,
+      "sql_recall": 1.0,
+      "sql_precision": 1.0,
+      "named_in_ref": true,
+      "truncated": false,
+      "total_stated": true,
+      "grounded": true,
+      "cost_usd": 0.02323,
+      "judge_usd": 0.01034,
+      "turn_s": 7.0
+    },
+    {
+      "id": "sql-2",
+      "kind": "and",
+      "result": "pass",
+      "detail": "",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 5,
+      "ref_n": 44,
+      "sql_n": 44,
+      "sql_match": true,
+      "sql_recall": 1.0,
+      "sql_precision": 1.0,
+      "named_in_ref": true,
+      "truncated": false,
+      "total_stated": true,
+      "grounded": true,
+      "cost_usd": 0.02268,
+      "judge_usd": 0.00984,
+      "turn_s": 6.63
+    },
+    {
+      "id": "sql-3",
+      "kind": "or-inside-and",
+      "result": "fail",
+      "detail": "query set != reference; reply states something the tools did not return",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 5,
+      "ref_n": 26,
+      "sql_n": 25,
+      "sql_match": false,
+      "sql_recall": 0.962,
+      "sql_precision": 1.0,
+      "named_in_ref": true,
+      "truncated": false,
+      "total_stated": false,
+      "grounded": false,
+      "cost_usd": 0.02949,
+      "judge_usd": 0.01466,
+      "turn_s": 7.03
+    },
+    {
+      "id": "sql-4",
+      "kind": "mix-is-there-anyone",
+      "result": "fail",
+      "detail": "named 4 wrong table candidate(s)",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 4,
+      "named_wrong_candidates": 4,
+      "named_other": 4,
+      "named_near_miss": 0,
+      "grounded": true,
+      "cost_usd": 0.0189,
+      "judge_usd": 0.00767,
+      "turn_s": 5.22
+    },
+    {
+      "id": "sql-5",
+      "kind": "mix-hasnt",
+      "result": "needs_grading",
+      "detail": "grade 5 named member(s) against the rubric",
+      "tools": [
+        "find_members"
+      ],
+      "used_sql": false,
+      "n_named": 5,
+      "blank_as_no": false,
+      "grounded": true,
+      "cost_usd": 0.03294,
+      "judge_usd": 0.01757,
+      "turn_s": 7.06
+    }
+  ],
+  "results": {
+    "pass": 2,
+    "fail": 2,
+    "needs_grading": 1,
+    "error": 0
+  },
+  "cost_usd": 0.1272
+}

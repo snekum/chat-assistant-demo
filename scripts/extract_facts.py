@@ -545,8 +545,69 @@ def load(model: str, conn=None) -> int:
         for r in recs.values():
             cur.execute(sql, [r["person_id"], r["name"], *[r["values"].get(c) for c in cols],
                               Jsonb(r["sources"]), f"{r['version']}/{r['model']}"])
-    print(f"loaded {len(recs)} rows into member_facts")
+    filled = fill_place_from_city(conn)
+    filled += fill_country_from_region(conn)
+    areas, unmapped = fill_market_areas(conn)
+    print(f"loaded {len(recs)} rows into member_facts; state/country filled from city: {filled}; "
+          f"market_areas set: {areas}")
+    if unmapped:
+        print(f"WARNING market names with no row in src/places.py (count toward no wider area "
+              f"until added): {unmapped}")
     return len(recs)
+
+
+# A city whose quote passed while the state's quote failed leaves "San Jose, <no state>": a
+# filter on state = 'California' then misses a Californian (found writing the SQL eval,
+# 2026-12-25: 10 such rows). Filled from the table itself, never from a hand list: only when
+# every other row with that city agrees on ONE state and ONE country. The source says so.
+FILL_SQL = """
+UPDATE member_facts m
+SET region = coalesce(m.region, s.region), country = coalesce(m.country, s.country),
+    sources = m.sources || jsonb_build_object('region_filled_from_city', m.city)
+FROM (SELECT city, min(region) AS region, min(country) AS country FROM member_facts
+      WHERE region IS NOT NULL AND country IS NOT NULL GROUP BY city
+      HAVING count(DISTINCT region) = 1 AND count(DISTINCT country) = 1) s
+WHERE m.city = s.city AND m.region IS NULL AND (m.country IS NULL OR m.country = s.country)
+"""
+
+
+def fill_country_from_region(conn) -> int:
+    """Blank country, known state -> the country src/places.py puts that state in (a Fremont,
+    California member with no country fell out of a country = 'United States' filter, SQL eval
+    sql-3, 2026-12-26). Only when the state's direct parent is a country, never a continent."""
+    import places
+    countries = {"united states": "United States", "australia": "Australia", "canada": "Canada"}
+    n = 0
+    rows = conn.execute("SELECT person_id, region FROM member_facts "
+                        "WHERE country IS NULL AND region IS NOT NULL").fetchall()
+    with conn.cursor() as cur:
+        for pid, region in rows:
+            up = [countries[q] for q in places.PARENTS.get(places.norm(region), ()) if q in countries]
+            if len(up) == 1:
+                cur.execute("UPDATE member_facts SET country = %s, sources = sources || "
+                            "jsonb_build_object('country_filled_from_region', region) "
+                            "WHERE person_id = %s", (up[0], pid))
+                n += 1
+    return n
+
+
+def fill_market_areas(conn) -> tuple[int, list[str]]:
+    """market_areas from markets via src/places.py, for every row. -> (rows, unmapped names)."""
+    import places
+    rows = conn.execute("SELECT person_id, markets FROM member_facts").fetchall()
+    missing = set()
+    with conn.cursor() as cur:
+        for pid, markets in rows:
+            areas, miss = places.areas_of(markets)
+            missing.update(miss)
+            cur.execute("UPDATE member_facts SET market_areas = %s WHERE person_id = %s", (areas, pid))
+    return len(rows), sorted(missing)
+
+
+def fill_place_from_city(conn) -> int:
+    with conn.cursor() as cur:
+        cur.execute(FILL_SQL)
+        return cur.rowcount
 
 
 # --- Self-check (offline: fake model output, no API) -----------------------------------------
@@ -670,6 +731,19 @@ def selfcheck() -> int:
                            "FROM member_facts WHERE person_id = %s", (pid,)).fetchone()
         expect(row[0] == "Texas" and row[1][:1] == ["fintech_banking"] and row[2] is True
                and row[3] is None and row[4], f"load writes typed columns + sources ({row[:4]})")
+        # Fill-from-city on two invented rows inside the same rolled-back transaction.
+        a, b = [r[0] for r in conn.execute(
+            "SELECT person_id FROM persons WHERE person_id <> %s LIMIT 2", (pid,))]
+        conn.execute("INSERT INTO member_facts (person_id, name, city, region, country, extractor) "
+                     "VALUES (%s, 'x', 'Zzcheckville', 'Zzstate', 'Zzland', 'selfcheck'), "
+                     "(%s, 'y', 'Zzcheckville', NULL, NULL, 'selfcheck') ON CONFLICT (person_id) "
+                     "DO UPDATE SET city = EXCLUDED.city, region = EXCLUDED.region, "
+                     "country = EXCLUDED.country", (a, b))
+        fill_place_from_city(conn)
+        got = conn.execute("SELECT region, country, sources->>'region_filled_from_city' FROM "
+                           "member_facts WHERE person_id = %s", (b,)).fetchone()
+        expect(got == ("Zzstate", "Zzland", "Zzcheckville"),
+               f"blank state and country filled from an agreeing city, source marked ({got})")
     finally:
         conn.rollback()
         conn.close()

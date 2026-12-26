@@ -1,0 +1,104 @@
+{
+  "questions": [
+    {
+      "id": "sql-1",
+      "kind": "one-condition",
+      "result": "pass",
+      "detail": "",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 5,
+      "ref_n": 22,
+      "sql_n": 22,
+      "sql_match": true,
+      "sql_recall": 1.0,
+      "sql_precision": 1.0,
+      "named_in_ref": true,
+      "truncated": false,
+      "total_stated": true,
+      "cost_usd": 0.009236,
+      "turn_s": 4.31
+    },
+    {
+      "id": "sql-2",
+      "kind": "and",
+      "result": "fail",
+      "detail": "query set != reference; named someone outside the reference",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 5,
+      "ref_n": 44,
+      "sql_n": 45,
+      "sql_match": false,
+      "sql_recall": 0.955,
+      "sql_precision": 0.933,
+      "named_in_ref": false,
+      "truncated": false,
+      "total_stated": false,
+      "cost_usd": 0.010452,
+      "turn_s": 4.68
+    },
+    {
+      "id": "sql-3",
+      "kind": "or-inside-and",
+      "result": "pass",
+      "detail": "",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 5,
+      "ref_n": 26,
+      "sql_n": 26,
+      "sql_match": true,
+      "sql_recall": 1.0,
+      "sql_precision": 1.0,
+      "named_in_ref": true,
+      "truncated": false,
+      "total_stated": true,
+      "cost_usd": 0.00934,
+      "turn_s": 3.77
+    },
+    {
+      "id": "sql-4",
+      "kind": "mix-is-there-anyone",
+      "result": "fail",
+      "detail": "named 4 wrong table candidate(s)",
+      "tools": [
+        "query_members"
+      ],
+      "used_sql": true,
+      "n_named": 4,
+      "named_wrong_candidates": 4,
+      "named_other": 4,
+      "named_near_miss": 0,
+      "cost_usd": 0.008157,
+      "turn_s": 2.86
+    },
+    {
+      "id": "sql-5",
+      "kind": "mix-hasnt",
+      "result": "needs_grading",
+      "detail": "grade 5 named member(s) against the rubric",
+      "tools": [
+        "find_members"
+      ],
+      "used_sql": false,
+      "n_named": 5,
+      "blank_as_no": false,
+      "cost_usd": 0.013606,
+      "turn_s": 6.98
+    }
+  ],
+  "results": {
+    "pass": 2,
+    "fail": 2,
+    "needs_grading": 1,
+    "error": 0
+  },
+  "cost_usd": 0.0508
+}
